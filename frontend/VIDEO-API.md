@@ -47,6 +47,7 @@ Erros dos métodos documentados retornam `{ "apiVersion": "v1", "error": { "code
 | --- | --- |
 | 400 | `empty_upload`, `invalid_mode`, `unexpected_body`, `upload_read_failed` |
 | 404 | `job_not_found` (desconhecido ou expirado), `api_disabled` |
+| 408 | `upload_timeout` |
 | 413 | `upload_too_large` |
 | 415 | `unsupported_media_type` |
 | 422 | `invalid_video` (cabeçalho incompatível ou truncado) |
@@ -56,13 +57,14 @@ Erros dos métodos documentados retornam `{ "apiVersion": "v1", "error": { "code
 | Variável | Padrão | Valores aceitos |
 | --- | --- | --- |
 | `APEX_VIDEO_API_ENABLED` | Desativada | `1` ativa as rotas locais |
+| `APEX_VIDEO_UPLOAD_TIMEOUT_MS` | 30.000 ms | Inteiro de 1 a 600.000 |
 | `APEX_VIDEO_MAX_BYTES` | 20 MiB | Inteiro de 1 até 500 MiB em bytes |
 | `APEX_VIDEO_MAX_JOBS` | 100 | Inteiro de 1 a 10.000 |
 | `APEX_VIDEO_JOB_TTL_SECONDS` | 900 | Inteiro de 1 a 86.400 |
 | `APEX_VIDEO_MAX_FRAMES` | 3 | Inteiro de 1 a 5 |
 | `APEX_VIDEO_MIN_CONFIDENCE` | 75 | Inteiro de 1 a 100 |
 
-Valores numéricos inválidos usam o padrão. O limite de bytes é aplicado durante a leitura, mesmo sem `Content-Length`. O worker local aceita um vídeo por vez. O MP4, os quadros e os recortes ficam em um diretório temporário privado, removido ao finalizar ou rejeitar o trabalho normalmente. Uma interrupção abrupta pode deixar arquivos temporários. Os trabalhos ficam na memória de um único processo e expiram a partir da criação ou desaparecem no reinício.
+Valores numéricos inválidos usam o padrão. O limite de bytes é aplicado durante a leitura, mesmo sem `Content-Length`. O prazo de upload é total, mesmo quando ainda chegam bytes. Se vencer, o arquivo parcial é removido e o worker é liberado. O worker local aceita um vídeo por vez. O MP4, os quadros e os recortes ficam em um diretório temporário privado, removido ao finalizar ou rejeitar o trabalho normalmente. Uma interrupção abrupta pode deixar arquivos temporários. FFmpeg e ffprobe recebem apenas o caminho local preparado pelo servidor, com referências externas do contêiner desativadas. Uma integração remota também precisa isolar o worker que decodifica arquivos não confiáveis e prever limpeza após interrupções abruptas. Os trabalhos ficam na memória de um único processo e expiram a partir da criação ou desaparecem no reinício.
 
 ## Reuso e integração futura
 

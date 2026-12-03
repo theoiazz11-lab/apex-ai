@@ -102,8 +102,7 @@ async function evaluateVideo(input: Extract<Input, { mode: "video" }>) {
     timeSeconds, speed: asOcrValue(speed), gear: asOcrValue(gear),
   })));
 
-  const missing = readings.length === 0 ||
-    readings.some(({ speed, gear }) => speed.value === null || gear.value === null);
+  const missing = readings.some(({ speed, gear }) => speed.value === null || gear.value === null);
   const limitations = [
     "A amostra usa a posição padrão do HUD do ACC e pressupõe velocidade em km/h. Confira os quadros originais.",
     ...analysis.warnings,
@@ -124,7 +123,7 @@ async function evaluateVideo(input: Extract<Input, { mode: "video" }>) {
     recommendations: ["Confirme a posição do HUD e compare as leituras com o vídeo nos instantes informados."],
     limitations,
   };
-  return { result, status: missing || limitation ? "limited" as const : "completed" as const };
+  return { result, status: !readings.length || missing || limitation ? "limited" as const : "completed" as const };
 }
 
 export async function processJob(id: string, input: Input) {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
@@ -10,13 +11,17 @@ import { setTimeout as delay } from "node:timers/promises";
 const path = "/api/v1/video-analyses";
 let server;
 let base;
+let stagingRoot;
 
 before(async () => {
+  stagingRoot = await mkdtemp(join(tmpdir(), "apex-api-tests-"));
   server = spawn(process.execPath, [
     "node_modules/next/dist/bin/next", "dev", "--hostname", "127.0.0.1", "--port", "0",
   ], {
     env: {
       ...process.env,
+      TMPDIR: stagingRoot,
+      APEX_VIDEO_UPLOAD_TIMEOUT_MS: "500",
       NEXT_TELEMETRY_DISABLED: "1",
       APEX_VIDEO_API_ENABLED: "1",
       APEX_VIDEO_MAX_BYTES: "65536",
@@ -53,6 +58,7 @@ after(async () => {
     server.kill();
     await exited;
   }
+  if (stagingRoot) await rm(stagingRoot, { recursive: true, force: true });
 });
 
 const post = (suffix = "", options = {}) =>
@@ -90,6 +96,15 @@ async function pollAccepted(response, mode) {
   assert.fail("O trabalho não chegou a um estado terminal");
 }
 
+async function expectNoStagedVideos() {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const staged = (await readdir(stagingRoot)).filter((name) => name.startsWith("apex-video-"));
+    if (staged.length === 0) return;
+    await delay(25);
+  }
+  assert.fail("Há diretórios de mídia que não foram removidos");
+}
+
 const mp4Header = Buffer.from("000000186674797069736f6d0000020069736f6d6d703431", "hex");
 const mp4 = (body) => ({ headers: { "Content-Type": "video/mp4" }, body });
 
@@ -124,6 +139,31 @@ test("aplica o limite ao fluxo sem Content-Length", async () => {
   await expectError(await post("", { ...mp4(body), duplex: "half" }), 413, "upload_too_large");
 });
 
+test("encerra upload interrompido pelo prazo e libera o worker e a mídia", async () => {
+  const response = await new Promise((resolve, reject) => {
+    const upload = httpRequest(base + path, {
+      method: "POST",
+      headers: { "Content-Type": "video/mp4", "Transfer-Encoding": "chunked" },
+    }, async (incoming) => {
+      try {
+        const chunks = [];
+        for await (const chunk of incoming) chunks.push(chunk);
+        resolve(new Response(Buffer.concat(chunks), { status: incoming.statusCode, headers: incoming.headers }));
+      } catch (error) {
+        reject(error);
+      } finally {
+        upload.destroy();
+      }
+    });
+    upload.setTimeout(2_000, () => upload.destroy(new Error("O servidor continuou esperando o upload")));
+    upload.on("error", reject);
+    upload.write(mp4Header);
+  });
+  await expectError(response, 408, "upload_timeout");
+  await expectNoStagedVideos();
+  await expectError(await post("", mp4("")), 400, "empty_upload");
+});
+
 test("rejeita modos desconhecidos e fixture com corpo", async () => {
   await expectError(await post("?mode=unknown"), 400, "invalid_mode");
   await expectError(await post("?mode=fixture", mp4(mp4Header)), 400, "unexpected_body");
@@ -153,6 +193,9 @@ test("upload relata apenas validação parcial, sem fabricar leituras", async ()
   assert.equal(job.status, "limited");
   assert.deepEqual(job.result.evidence, [{ type: "container_header", format: "mp4", bytes: 24 }]);
   assert.equal(job.result.source, "uploaded_video");
+  assert.deepEqual(job.result.readings, []);
+  assert.ok(job.result.limitations.some((message) => message.includes("decodificar")));
+  assert.ok(job.result.limitations.every((message) => !message.startsWith("HUD ausente")));
   assert.equal(job.result.simulated, false);
   assert.equal(job.result.car, null);
   assert.equal(job.result.track, null);
@@ -210,6 +253,10 @@ test("MP4 sem HUD mantém valores nulos e explica a limitação", async () => {
     assert.equal(gear.confidence, null);
   }
   assert.ok(job.result.limitations.some((message) => message.includes("HUD")));
+});
+
+test("remove os temporários após rejeição, falha na decodificação e conclusão do OCR", async () => {
+  await expectNoStagedVideos();
 });
 
 test("recusa novo trabalho quando o armazenamento local atinge o limite", async () => {

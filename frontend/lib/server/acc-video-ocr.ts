@@ -6,6 +6,9 @@ import { ACC_HUD_REGIONS, getHudRegionPixels } from "../video/hudDetector";
 import { parseOcrValue } from "../video/hud-value";
 
 const exec = promisify(execFile);
+const localMovInput = [
+  "-protocol_whitelist", "file", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0",
+];
 const width = 1280;
 const height = 720;
 
@@ -35,10 +38,10 @@ export async function readAccVideo(
   let samples: Sample[];
   try {
     const { stdout } = await exec("ffprobe", [
-      "-v", "error", "-protocol_whitelist", "file", "-f", "mov",
+      "-v", "error", ...localMovInput,
       "-select_streams", "v:0", "-show_entries", "stream=width,height:stream_disposition=attached_pic",
       "-of", "json", input,
-    ], { timeout: 4_000, maxBuffer: 16_384 });
+    ], { killSignal: "SIGKILL", timeout: 4_000, maxBuffer: 16_384 });
     const stream = JSON.parse(stdout).streams?.[0];
     if (!stream || stream.disposition?.attached_pic || stream.width < 640 || stream.height < 360 ||
         stream.width > 3840 || stream.height > 2160 ||
@@ -48,13 +51,13 @@ export async function readAccVideo(
 
     const { stderr } = await exec("ffmpeg", [
       "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info",
-      "-protocol_whitelist", "file", "-f", "mov", "-threads", "1",
+      ...localMovInput, "-threads", "1",
       "-max_pixels", String(3840 * 2160), "-noautorotate", "-t", "8", "-i", input,
       "-map", "0:v:0", "-filter_threads", "1",
       "-vf", "select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,1),showinfo,scale=1280:720,format=gray",
       "-fps_mode", "passthrough", "-frames:v", String(maxFrames), "-threads", "1",
       "-f", "rawvideo", join(directory, "frames.gray"),
-    ], { timeout: 10_000, maxBuffer: 128 * 1024 });
+    ], { killSignal: "SIGKILL", timeout: 10_000, maxBuffer: 128 * 1024 });
 
     samples = [...stderr.matchAll(/showinfo[^\n]*?\bn:\s*(\d+)[^\n]*?\bpts_time:\s*([\d.eE+-]+)/g)]
       .slice(0, maxFrames)
@@ -121,7 +124,7 @@ async function recognize(frame: Buffer, type: "speed" | "gear", directory: strin
   await writeFile(path, image);
   const { stdout } = await exec("tesseract", [
     path, "stdout", "-l", "eng", "--psm", type === "gear" ? "10" : "7", "tsv",
-  ], { timeout: 2_000, maxBuffer: 16_384, env: { ...process.env, OMP_THREAD_LIMIT: "1" } });
+  ], { killSignal: "SIGKILL", timeout: 2_000, maxBuffer: 16_384, env: { ...process.env, OMP_THREAD_LIMIT: "1" } });
   const words = stdout.split(/\r?\n/).map((line) => line.split("\t"))
     .filter((cells) => cells[0] === "5" && cells[11]?.trim());
   if (words.length !== 1) return { value: null, confidence: null, source };

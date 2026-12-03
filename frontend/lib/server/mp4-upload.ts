@@ -34,9 +34,17 @@ export async function readUpload(
 
   let bytes = 0;
   const reader = request.body.getReader();
+  let expired = false;
+  const timeout = setTimeout(() => {
+    expired = true;
+    void reader.cancel().catch(() => {});
+  }, setting("APEX_VIDEO_UPLOAD_TIMEOUT_MS", 30_000, 600_000));
+  const timeoutResponse = () =>
+    problem(408, "upload_timeout", "O upload não foi concluído no prazo configurado.");
   try {
     for (;;) {
       const { value, done } = await reader.read();
+      if (expired) return timeoutResponse();
       if (done) break;
       const offset = bytes;
       bytes += value.byteLength;
@@ -50,8 +58,10 @@ export async function readUpload(
       }
     }
   } catch {
+    if (expired) return timeoutResponse();
     return problem(400, "upload_read_failed", "Não foi possível ler o upload.");
   } finally {
+    clearTimeout(timeout);
     reader.releaseLock();
   }
 
