@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { after, before, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+
+const path = "/api/v1/video-analyses";
+let server;
+let base;
+
+before(async () => {
+  server = spawn(process.execPath, [
+    "node_modules/next/dist/bin/next", "dev", "--hostname", "127.0.0.1", "--port", "0",
+  ], {
+    env: {
+      ...process.env,
+      NEXT_TELEMETRY_DISABLED: "1",
+      APEX_VIDEO_API_ENABLED: "1",
+      APEX_VIDEO_MAX_BYTES: "32",
+      APEX_VIDEO_MAX_JOBS: "2",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  await new Promise((resolve, reject) => {
+    let output = "";
+    const timer = setTimeout(() => reject(new Error(output)), 30_000);
+    const capture = (chunk) => {
+      output += chunk;
+      const address = output.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+      if (address && output.includes("Ready in")) {
+        clearTimeout(timer);
+        base = address;
+        resolve();
+      }
+    };
+    server.stdout.on("data", capture);
+    server.stderr.on("data", capture);
+    server.once("exit", () => {
+      clearTimeout(timer);
+      reject(new Error(output));
+    });
+  });
+});
+
+after(async () => {
+  if (server?.exitCode === null) {
+    const exited = once(server, "exit");
+    server.kill();
+    await exited;
+  }
+});
+
+const post = (suffix = "", options = {}) =>
+  fetch(base + path + suffix, { method: "POST", ...options });
+
+async function expectError(response, status, code) {
+  assert.equal(response.status, status);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const body = await response.json();
+  assert.equal(body.apiVersion, "v1");
+  assert.equal(body.error.code, code);
+  assert.equal(typeof body.error.message, "string");
+}
+
+async function pollAccepted(response, mode) {
+  assert.equal(response.status, 202);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const job = await response.json();
+  assert.match(job.id, /^[a-f0-9-]{36}$/);
+  assert.equal(job.apiVersion, "v1");
+  assert.equal(job.status, "queued");
+  assert.equal(job.mode, mode);
+  assert.equal(job.result, null);
+  const location = response.headers.get("location");
+  assert.equal(location, path + "/" + job.id);
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const status = await fetch(base + location);
+    assert.equal(status.status, 200);
+    assert.equal(status.headers.get("cache-control"), "no-store");
+    const current = await status.json();
+    assert.equal(current.id, job.id);
+    if (!["queued", "processing"].includes(current.status)) return current;
+    await delay(50);
+  }
+  assert.fail("O trabalho não chegou a um estado terminal");
+}
+
+const mp4Header = Buffer.from("000000186674797069736f6d0000020069736f6d6d703431", "hex");
+const mp4 = (body) => ({ headers: { "Content-Type": "video/mp4" }, body });
+
+test("rejeita upload vazio", async () => {
+  await expectError(await post("", mp4("")), 400, "empty_upload");
+});
+
+test("rejeita MIME não suportado", async () => {
+  await expectError(await post("", { body: "text" }), 415, "unsupported_media_type");
+});
+
+test("rejeita assinatura incompatível com MP4", async () => {
+  await expectError(await post("", mp4(Buffer.alloc(24))), 422, "invalid_video");
+});
+
+test("rejeita cabeçalho MP4 truncado", async () => {
+  await expectError(await post("", mp4(mp4Header.subarray(0, 16))), 422, "invalid_video");
+});
+
+test("rejeita tamanho anunciado acima do limite", async () => {
+  await expectError(await post("", mp4(Buffer.alloc(33))), 413, "upload_too_large");
+});
+
+test("aplica o limite ao fluxo sem Content-Length", async () => {
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(mp4Header);
+      controller.enqueue(new Uint8Array(9));
+      controller.close();
+    },
+  });
+  await expectError(await post("", { ...mp4(body), duplex: "half" }), 413, "upload_too_large");
+});
+
+test("rejeita modos desconhecidos e fixture com corpo", async () => {
+  await expectError(await post("?mode=unknown"), 400, "invalid_mode");
+  await expectError(await post("?mode=fixture", mp4(mp4Header)), 400, "unexpected_body");
+});
+
+test("retorna erro para ID inexistente", async () => {
+  await expectError(await fetch(base + path + "/00000000-0000-4000-8000-000000000000"), 404, "job_not_found");
+});
+
+test("fixture explícita identifica a origem e retorna observações do analisador", async () => {
+  const job = await pollAccepted(await post("?mode=fixture"), "fixture");
+  assert.equal(job.status, "completed");
+  assert.equal(job.result.source, "synthetic_hud");
+  assert.equal(job.result.simulated, true);
+  assert.equal(job.result.car, null);
+  assert.equal(job.result.track, null);
+  assert.deepEqual(
+    job.result.evidence.map(({ type, value }) => [type, value]),
+    [["speed-increase", 20], ["gear-change", 1]],
+  );
+  assert.ok(job.result.recommendations.length);
+  assert.ok(job.result.limitations.length);
+});
+
+test("upload relata apenas validação parcial, sem fabricar leituras", async () => {
+  const job = await pollAccepted(await post("", mp4(mp4Header)), "video");
+  assert.equal(job.status, "limited");
+  assert.deepEqual(job.result.evidence, [{ type: "container_header", format: "mp4", bytes: 24 }]);
+  assert.equal(job.result.source, "uploaded_video");
+  assert.equal(job.result.simulated, false);
+  assert.equal(job.result.car, null);
+  assert.equal(job.result.track, null);
+  assert.ok(job.result.limitations.length);
+});
+
+test("recusa novo trabalho quando o armazenamento local atinge o limite", async () => {
+  await expectError(await post("?mode=fixture"), 429, "job_capacity_reached");
+});
