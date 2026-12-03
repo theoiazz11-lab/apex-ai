@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readAccVideo, type HudFrame } from "./acc-video-ocr";
 import {
   analyzeDrivingFromVideo,
   type DrivingObservation,
@@ -6,7 +7,7 @@ import {
 
 export const jobPath = "/api/v1/video-analyses";
 
-type Input = { mode: "fixture" } | { mode: "video"; bytes: number };
+type Input = { mode: "fixture" } | { mode: "video"; bytes: number; directory: string };
 type ContainerEvidence = { type: "container_header"; format: "mp4"; bytes: number };
 type Result = {
   car: string | null;
@@ -15,7 +16,7 @@ type Result = {
   limitations: string[];
 } & (
   | { source: "synthetic_hud"; simulated: true; evidence: DrivingObservation[] }
-  | { source: "uploaded_video"; simulated: false; evidence: ContainerEvidence[] }
+  | { source: "uploaded_video"; simulated: false; evidence: (ContainerEvidence | DrivingObservation)[]; readings: HudFrame[] }
 );
 
 type Job = {
@@ -63,21 +64,7 @@ export function getJob(id: string) {
   return entry.job;
 }
 
-function evaluate(input: Input): Result {
-  if (input.mode === "video") {
-    return {
-      source: "uploaded_video",
-      simulated: false,
-      car: null,
-      track: null,
-      evidence: [{ type: "container_header", format: "mp4", bytes: input.bytes }],
-      recommendations: ["Use a análise de vídeo existente no navegador para extrair leituras do HUD."],
-      limitations: [
-        "Apenas o cabeçalho e o tamanho foram verificados. O vídeo não foi decodificado e o HUD não foi analisado.",
-      ],
-    };
-  }
-
+function evaluateFixture(): Result {
   const readings = [
     { timeSeconds: 0, speed: 100, gear: 3 },
     { timeSeconds: 0.5, speed: 110, gear: 3 },
@@ -103,18 +90,53 @@ function evaluate(input: Input): Result {
   };
 }
 
-export function processJob(id: string, input: Input) {
+async function evaluateVideo(input: Extract<Input, { mode: "video" }>) {
+  const { readings, limitation } = await readAccVideo(
+    input.directory,
+    setting("APEX_VIDEO_MAX_FRAMES", 3, 5),
+    setting("APEX_VIDEO_MIN_CONFIDENCE", 75, 100),
+  );
+  const asOcrValue = ({ value, confidence }: HudFrame["speed"]) =>
+    ({ value, confidence: confidence ?? 0, rawText: "" });
+  const analysis = analyzeDrivingFromVideo(readings.map(({ timeSeconds, speed, gear }) => ({
+    timeSeconds, speed: asOcrValue(speed), gear: asOcrValue(gear),
+  })));
+
+  const missing = readings.some(({ speed, gear }) => speed.value === null || gear.value === null);
+  const limitations = [
+    "A amostra usa a posição padrão do HUD do ACC e pressupõe velocidade em km/h. Confira os quadros originais.",
+    ...analysis.warnings,
+  ];
+  if (limitation) limitations.unshift(limitation);
+  if (missing) limitations.unshift("HUD ausente ou ilegível em parte ou em toda a amostra.");
+
+  const result: Result = {
+    source: "uploaded_video",
+    simulated: false,
+    car: null,
+    track: null,
+    readings,
+    evidence: [
+      { type: "container_header", format: "mp4", bytes: input.bytes },
+      ...analysis.observations,
+    ],
+    recommendations: ["Confirme a posição do HUD e compare as leituras com o vídeo nos instantes informados."],
+    limitations,
+  };
+  return { result, status: !readings.length || missing || limitation ? "limited" as const : "completed" as const };
+}
+
+export async function processJob(id: string, input: Input) {
   const entry = jobs.get(id);
   if (!entry) return;
 
   const identity = { id, mode: input.mode };
   entry.job = { ...identity, status: "processing", result: null };
   try {
-    entry.job = {
-      ...identity,
-      status: input.mode === "fixture" ? "completed" : "limited",
-      result: evaluate(input),
-    };
+    const outcome = input.mode === "fixture"
+      ? { status: "completed" as const, result: evaluateFixture() }
+      : await evaluateVideo(input);
+    entry.job = { ...identity, ...outcome };
   } catch {
     entry.job = {
       ...identity,
